@@ -51,24 +51,56 @@ func run() error {
 			})
 		}
 	}
-	encoded, err := json.MarshalIndent(vectors, "", "  ")
-	if err != nil {
-		return err
+	var memory []vector
+	for _, length := range []int{0, 1, 15, 16, 17, 63, 64, 65, 257} {
+		key := bytes.Repeat([]byte{0x27}, 32)
+		keyHmac := bytes.Repeat([]byte{0x65}, 32)
+		iv := bytes.Repeat([]byte{0x31}, 16)
+		data := make([]byte, length)
+		for index := range data {
+			data[index] = byte(index*37 + 19)
+		}
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return err
+		}
+		envelope := make([]byte, length+81)
+		envelope[0] = 1
+		copy(envelope[1:], iv)
+		cipher.NewCTR(block, iv).XORKeyStream(envelope[17:17+length], data)
+		mac := hmac.New(sha512.New, keyHmac)
+		mac.Write(envelope[1 : 17+length])
+		copy(envelope[17+length:], mac.Sum(nil))
+		memory = append(memory, vector{Key: hex.EncodeToString(key), KeyHmac: hex.EncodeToString(keyHmac),
+			IV: hex.EncodeToString(iv), Data: hex.EncodeToString(data), Envelope: hex.EncodeToString(envelope)})
 	}
-	encoded = append(encoded, '\n')
 	_, source, _, _ := runtime.Caller(0)
-	path := filepath.Join(filepath.Dir(source), "../fixtures/aes-ctr-hmac-vectors.json")
-	if *write {
-		return os.WriteFile(path, encoded, 0644)
+	for name, values := range map[string][]vector{
+		"aes-ctr-hmac-vectors.json":        vectors,
+		"aes-ctr-hmac-memory-vectors.json": memory,
+	} {
+		encoded, err := json.MarshalIndent(values, "", "  ")
+		if err != nil {
+			return err
+		}
+		encoded = append(encoded, '\n')
+		path := filepath.Join(filepath.Dir(source), "../fixtures", name)
+		if *write {
+			if err := os.WriteFile(path, encoded, 0644); err != nil {
+				return err
+			}
+			continue
+		}
+		existing, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(existing, encoded) {
+			return fmt.Errorf("%s differs from Go reference", name)
+		}
 	}
-	existing, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(existing, encoded) {
-		return fmt.Errorf("AES-CTR/HMAC fixtures differ from Go reference")
-	}
-	fmt.Printf("PASS: %d Go AES-CTR/HMAC-SHA512 reference vectors\n", len(vectors))
+
+	fmt.Printf("PASS: %d Go AES-CTR/HMAC-SHA512 reference vectors\n", len(vectors)+len(memory))
 	return nil
 }
 

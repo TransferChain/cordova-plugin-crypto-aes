@@ -115,7 +115,9 @@ public final class AES extends CordovaPlugin {
 
     @Override
     public boolean execute(String action, JSONArray args, CallbackContext callback) {
-        if (action.equals("open") || action.equals("commit") || action.equals("rollback") || action.equals("create") || action.equals("update") || action.equals("finalize") || action.equals("abort")) {
+        boolean transactionAction = action.equals("open") || action.equals("commit") || action.equals("rollback");
+        boolean sessionAction = action.equals("create") || action.equals("update") || action.equals("finalize") || action.equals("abort");
+        if (transactionAction || sessionAction) {
             try {
                 enqueueStream(() -> stream(action, args, callback));
             } catch (RuntimeException error) {
@@ -125,11 +127,26 @@ public final class AES extends CordovaPlugin {
             return true;
         }
 
-        if (!(action.equals("encrypt") || action.equals("decrypt"))) return false;
+        boolean memoryAction = action.equals("decryptBytes") || action.equals("encryptBytes");
+        boolean recordAction = action.equals("sealRecord") || action.equals("openRecord");
+        boolean oneShotAction = action.equals("encrypt") || action.equals("decrypt");
+        if (!(memoryAction || recordAction || oneShotAction)) return false;
 
         try {
             cordova.getThreadPool().execute(() -> {
                 try {
+                    if (recordAction) {
+                        if (args.length() != 4 || !(args.opt(0) instanceof JSONObject)) {
+                            throw invalid("Expected profile, secret, info and data.");
+                        }
+                        callback.sendPluginResult(performRecord(action.equals("sealRecord"), new CordovaArgs(args)));
+                        return;
+                    }
+                    if (memoryAction) {
+                        if (args.length() != 3) throw invalid("Expected key, keyHmac and envelope.");
+                        callback.sendPluginResult(performBytes(action.equals("encryptBytes"), new CordovaArgs(args)));
+                        return;
+                    }
                     if (args.length() != 6 || !(args.opt(0) instanceof JSONObject)) {
                         throw invalid("Expected one options object.");
                     }
@@ -150,6 +167,149 @@ public final class AES extends CordovaPlugin {
         }
 
         return true;
+    }
+
+    // Bounded authenticated V1 memory operations; no stream/file registry.
+    static PluginResult performBytes(boolean encrypt, CordovaArgs args) throws Exception {
+        List<byte[]> buffers = new ArrayList<>();
+        try {
+            byte[] key = bytes(args, 0, "key", 32, 32, buffers);
+            byte[] keyHmac = bytes(args, 1, "keyHmac", 32, 32, buffers);
+            byte[] data = bytes(args, 2, "data", encrypt ? 0 : 81, encrypt ? 65536 : 65536 + 81, buffers);
+            Mac mac = Mac.getInstance("HmacSHA512");
+            mac.init(new SecretKeySpec(keyHmac, "HmacSHA512"));
+            byte[] iv = new byte[16];
+            buffers.add(iv);
+            int length = encrypt ? data.length : data.length - 81;
+            if (encrypt) {
+                new SecureRandom().nextBytes(iv);
+            } else {
+                if (data[0] != 1) throw invalid("Unsupported envelope version.");
+                mac.update(data, 1, data.length - 65);
+                byte[] expected = mac.doFinal();
+                byte[] tag = Arrays.copyOfRange(data, data.length - 64, data.length);
+                buffers.add(expected);
+                buffers.add(tag);
+                if (!MessageDigest.isEqual(expected, tag)) {
+                    throw new CryptoFailure("AUTHENTICATION_FAILED", "AES-CTR HMAC authentication failed.");
+                }
+                System.arraycopy(data, 1, iv, 0, 16);
+            }
+            checkCounter(iv, length);
+            Cipher cipher = Cipher.getInstance("AES/CTR/NoPadding");
+            cipher.init(encrypt ? Cipher.ENCRYPT_MODE : Cipher.DECRYPT_MODE,
+                new SecretKeySpec(key, "AES"), new IvParameterSpec(iv));
+            byte[] output = cipher.doFinal(data, encrypt ? 0 : 17, length);
+            buffers.add(output);
+            if (!encrypt) return new PluginResult(PluginResult.Status.OK, output);
+            byte[] envelope = new byte[length + 81];
+            buffers.add(envelope);
+            envelope[0] = 1;
+            System.arraycopy(iv, 0, envelope, 1, 16);
+            System.arraycopy(output, 0, envelope, 17, length);
+            mac.update(envelope, 1, length + 16);
+            byte[] tag = mac.doFinal();
+            buffers.add(tag);
+            System.arraycopy(tag, 0, envelope, length + 17, 64);
+            return new PluginResult(PluginResult.Status.OK, envelope);
+        } finally {
+            for (byte[] buffer : buffers) Arrays.fill(buffer, (byte) 0);
+        }
+    }
+
+    // COMPOSITE DATABASE RECORD (profiles 2 and 3, HKDF-SHA256 + AES-256-GCM)
+    // sealRecord/openRecord perform, in ONE bridge call, exactly the steps the JS layer
+    // used to issue as four separate calls (random salt, random nonce, HKDF, GCM). The
+    // envelope is unchanged: profile(1) | version 1 (1) | iterations 0 (4, big-endian) |
+    // salt(16) | nonce(12) | ciphertext | GCM tag(16). Profile 1 (PBKDF2) is not served here.
+    private static final int RECORD_HEADER = 34;
+    private static final int RECORD_OVERHEAD = RECORD_HEADER + 16;
+    private static final int RECORD_MAX_DATA = 1048576;
+
+    // Argument order: [{profile}, secret, info, data]. data is the plaintext for sealRecord
+    // and the complete envelope for openRecord. Bounds mirror the separate HKDF and GCM
+    // actions so every rejection keeps its code.
+    static PluginResult performRecord(boolean seal, CordovaArgs args) throws Exception {
+        List<byte[]> buffers = new ArrayList<>();
+        try {
+            int profile = integer(args.getJSONObject(0), "profile", 2, 3);
+            byte[] secret = bytes(args, 1, "secret", 1, 1048576, buffers);
+            byte[] info = bytes(args, 2, "info", 0, 65536, buffers);
+            byte[] data = bytes(args, 3, "data", seal ? 0 : RECORD_OVERHEAD,
+                RECORD_MAX_DATA + (seal ? 0 : RECORD_OVERHEAD), buffers);
+            byte[] output;
+            if (seal) {
+                byte[] salt = new byte[16], nonce = new byte[12];
+                buffers.add(salt);
+                buffers.add(nonce);
+                SecureRandom random = new SecureRandom();
+                random.nextBytes(salt);
+                random.nextBytes(nonce);
+                output = sealRecord(profile, secret, info, data, salt, nonce, buffers);
+            } else {
+                output = openRecord(profile, secret, info, data, buffers);
+            }
+            buffers.add(output);
+            return new PluginResult(PluginResult.Status.OK, output);
+        } finally {
+            for (byte[] buffer : buffers) Arrays.fill(buffer, (byte) 0);
+        }
+    }
+
+    // Salt and nonce are parameters (not generated here) so tests can pin fixed vectors.
+    // Every intermediate is registered in buffers; the caller wipes them in finally.
+    static byte[] sealRecord(int profile, byte[] secret, byte[] info, byte[] plain, byte[] salt,
+            byte[] nonce, List<byte[]> buffers) throws Exception {
+        byte[] key = recordKey(secret, salt, info, buffers);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
+        // The provider returns ciphertext followed by the tag, the same layout stored on disk.
+        byte[] sealed = cipher.doFinal(plain);
+        buffers.add(sealed);
+        byte[] record = new byte[RECORD_HEADER + sealed.length];
+        buffers.add(record);
+        record[0] = (byte) profile;
+        record[1] = 1;
+        System.arraycopy(salt, 0, record, 6, 16);
+        System.arraycopy(nonce, 0, record, 22, 12);
+        System.arraycopy(sealed, 0, record, RECORD_HEADER, sealed.length);
+        return record;
+    }
+
+    // A bad tag surfaces as AEADBadTagException, which execute() maps to AUTHENTICATION_FAILED
+    // exactly like the separate GCM decrypt action; no plaintext exists before that check.
+    static byte[] openRecord(int profile, byte[] secret, byte[] info, byte[] record,
+            List<byte[]> buffers) throws Exception {
+        boolean header = record[0] == profile && record[1] == 1 &&
+            record[2] == 0 && record[3] == 0 && record[4] == 0 && record[5] == 0;
+        if (!header) throw invalid("Invalid record header.");
+
+        byte[] salt = Arrays.copyOfRange(record, 6, 22);
+        byte[] nonce = Arrays.copyOfRange(record, 22, RECORD_HEADER);
+        byte[] sealed = Arrays.copyOfRange(record, RECORD_HEADER, record.length);
+        buffers.add(salt);
+        buffers.add(nonce);
+        buffers.add(sealed);
+        byte[] key = recordKey(secret, salt, info, buffers);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
+        return cipher.doFinal(sealed);
+    }
+
+    // RFC 5869 HKDF-SHA256 for one 32-byte output block: T(1) = HMAC(PRK, info | 0x01).
+    // This is the same value the HKDF plugin derives for keyLength 32; salt is never empty here.
+    private static byte[] recordKey(byte[] secret, byte[] salt, byte[] info, List<byte[]> buffers)
+            throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(salt, "HmacSHA256"));
+        byte[] prk = mac.doFinal(secret);
+        buffers.add(prk);
+        mac.init(new SecretKeySpec(prk, "HmacSHA256"));
+        mac.update(info);
+        mac.update((byte) 1);
+        byte[] key = mac.doFinal();
+        buffers.add(key);
+        return key;
     }
 
     // GCM and standard CTR finish in one call. ctr-with-hmac uses the separate

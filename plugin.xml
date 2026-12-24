@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <plugin xmlns="http://apache.org/cordova/ns/plugins/1.0"
-        id="cordova-plugin-crypto-aes" version="1.0.0">
+        id="cordova-plugin-crypto-aes" version="1.1.0">
     <name>AES</name>
     <js-module src="www/utils/throw.js" name="utils/throw" />
     <description>Native AES operations for Android and iOS.</description>
@@ -23,6 +23,7 @@
             </feature>
         </config-file>
         <source-file src="src/ios/AES.swift" />
+        <source-file src="src/ios/AESMemoryCore.swift" />
         <framework src="Security.framework" />
         <framework src="CryptoKit.framework" />
     </platform>
