@@ -42,6 +42,8 @@ This namespace is separate from Apple's native CryptoKit framework.
 ```text
 encrypt(options), decrypt(options), open(callback)
 Inside open: create(options), update(sessionID, data), finalize(sessionID), abort(sessionID)
+In memory, up to 64 KiB: encryptBytes(options), decryptBytes(options)
+Composite record: sealRecord(options), openRecord(options)
 ```
 
 See [the developer guide](DEVELOPMENT.md) for argument details, native

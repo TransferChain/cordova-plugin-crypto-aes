@@ -118,7 +118,20 @@ function fileReference(url) {
           (file) => {
             if (!file)
               reject({ code: 'NOT_FOUND', message: 'Key does not exists!' })
-            else resolve(file)
+            else {
+              try {
+                // Preserve the native finalize URL for ownership cleanup. A
+                // WebView-origin localURL can contain a development-server port
+                // that Cordova File's resolve URL guard rejects on a later call.
+                Object.defineProperty(file, 'nativeURL', { value: url })
+                resolve(file)
+              } catch {
+                reject({
+                  code: 'OPERATION_FAILED',
+                  message: 'Unable to retain the AES output reference.'
+                })
+              }
+            }
           },
           () =>
             reject({
@@ -252,6 +265,107 @@ async function open(operation) {
   }
 }
 
+// Copy the visible range into transport bytes this call owns, so the caller's
+// buffer is never exposed to or wiped by the bridge. The caller zeroes `owned`.
+function snapshot(owned, value, name, min, max) {
+  const source = value instanceof Uint8Array ? value.buffer : value,
+    transport = buffer(value, name, min, max),
+    bytes =
+      transport === source
+        ? new Uint8Array(transport).slice()
+        : new Uint8Array(transport)
+
+  owned.push(bytes)
+  return bytes.buffer
+}
+
+async function callBytes(action, options) {
+  optionsObject(options)
+  const encrypt = action === 'encryptBytes',
+    owned = []
+
+  try {
+    const args = [
+        snapshot(owned, options.key, 'key', 32, 32),
+        snapshot(owned, options.keyHmac, 'keyHmac', 32, 32),
+        snapshot(
+          owned,
+          options.data,
+          'data',
+          encrypt ? 0 : 81,
+          encrypt ? 65536 : 65536 + 81
+        )
+      ],
+      // Android cordova/exec rewrites this array's binary entries to base64.
+      // Capture the expected length before dispatch; keep owned bytes separate.
+      expectedSize = args[2].byteLength + (encrypt ? 81 : -81),
+      result = await invoke(action, args),
+      invalidResult =
+        !(result instanceof ArrayBuffer) || result.byteLength !== expectedSize
+
+    if (invalidResult) {
+      if (result instanceof ArrayBuffer) new Uint8Array(result).fill(0)
+
+      SendThrow({
+        code: 'OPERATION_FAILED',
+        message: 'Invalid authenticated AES result.'
+      })
+    }
+
+    return new Uint8Array(result)
+  } finally {
+    for (const bytes of owned) bytes.fill(0)
+  }
+}
+
+// Composite database record (profiles 2 and 3): one native call replaces the
+// random/random/HKDF/GCM (seal) and HKDF/GCM (open) sequence. Argument order is
+// [{profile}, secret, info, data]; data is plaintext for seal and the complete
+// envelope for open. The 50 bytes are the 34-byte header plus the 16-byte tag.
+async function callRecord(action, options) {
+  optionsObject(options)
+  const seal = action === 'sealRecord',
+    owned = []
+
+  if (options.profile !== 2 && options.profile !== 3) {
+    throw invalid('profile must be 2 or 3.')
+  }
+
+  try {
+    const args = [
+        { profile: options.profile },
+        snapshot(owned, options.secret, 'secret', 1, 1048576),
+        snapshot(owned, options.info, 'info', 0, 65536),
+        snapshot(
+          owned,
+          options.data,
+          'data',
+          seal ? 0 : 50,
+          seal ? 1048576 : 1048576 + 50
+        )
+      ],
+      // Capture the expected length before dispatch; Android rewrites binary
+      // entries to base64 while owned keeps the original bytes to wipe.
+      expectedSize = args[3].byteLength + (seal ? 50 : -50),
+      result = await invoke(action, args),
+      invalidResult =
+        !(result instanceof ArrayBuffer) || result.byteLength !== expectedSize
+
+    if (invalidResult) {
+      if (result instanceof ArrayBuffer) new Uint8Array(result).fill(0)
+
+      SendThrow({
+        code: 'OPERATION_FAILED',
+        message: 'Invalid authenticated AES result.'
+      })
+    }
+
+    return new Uint8Array(result)
+  } finally {
+    for (const bytes of owned) bytes.fill(0)
+  }
+}
+
 // TWO API SHAPES, TWO OUTPUT CONTRACTS
 //
 // 1. encrypt/decrypt(options) handles bounded, one-shot GCM or CTR payloads.
@@ -276,6 +390,10 @@ async function open(operation) {
 // Await open before consuming a returned file; failure may remove finalized files.
 module.exports = Object.freeze({
   open,
+  encryptBytes: (options) => callBytes('encryptBytes', options),
+  decryptBytes: (options) => callBytes('decryptBytes', options),
+  sealRecord: (options) => callRecord('sealRecord', options),
+  openRecord: (options) => callRecord('openRecord', options),
   async encrypt(options) {
     return call('encrypt', options)
   },

@@ -318,7 +318,7 @@ final class AES: CDVPlugin {
             }
 
             if encrypt {
-                try AES.checkCounter(iv, total)
+                try AESMemoryCore.checkCounter(iv, total)
                 if data.isEmpty { return }
 
                 var encrypted = try transform(data)
@@ -402,7 +402,7 @@ final class AES: CDVPlugin {
 
                 try writer!.close();
                 writer = nil
-                try AES.checkCounter(iv, total - 81)
+                try AESMemoryCore.checkCounter(iv, total - 81)
                 // Only start decrypting after authenticating the entire ciphertext spool.
                 // This prevents unverified plaintext from becoming a returned file.
                 try startCipher()
@@ -469,6 +469,121 @@ final class AES: CDVPlugin {
             tail.resetBytes(in: 0..<tail.count)
             mac = nil
         }
+    }
+
+    @objc(decryptBytes:)
+    func decryptBytes(_ command: CDVInvokedUrlCommand) { runBytes(false, command) }
+
+    @objc(encryptBytes:)
+    func encryptBytes(_ command: CDVInvokedUrlCommand) { runBytes(true, command) }
+
+    // Bounded V1 memory operations; authentication precedes plaintext creation.
+    private func runBytes(_ encrypt: Bool, _ command: CDVInvokedUrlCommand) {
+        commandDelegate.run(inBackground: {
+            do {
+                guard command.arguments.count == 3 else {
+                    throw Self.invalid("Expected key, keyHmac and data.")
+                }
+                var key = try Self.bytes(command.arguments, 0, "key", 32, 32)
+                defer { key.resetBytes(in: 0..<key.count) }
+                var keyHmac = try Self.bytes(command.arguments, 1, "keyHmac", 32, 32)
+                defer { keyHmac.resetBytes(in: 0..<keyHmac.count) }
+                var data = try Self.bytes(command.arguments, 2, "data", encrypt ? 0 : 81,
+                                          encrypt ? 65536 : 65536 + 81)
+                defer { data.resetBytes(in: 0..<data.count) }
+                if !encrypt {
+                    var output = try AESMemoryCore.decryptPassword(data, key: key, hmacKey: keyHmac)
+                    defer { output.resetBytes(in: 0..<output.count) }
+                    self.commandDelegate.send(CDVPluginResult(status: CDVCommandStatus_OK,
+                        messageAsArrayBuffer: output), callbackId: command.callbackId)
+                    return
+                }
+                var iv = Data(count: 16)
+                defer { iv.resetBytes(in: 0..<iv.count) }
+                let status = iv.withUnsafeMutableBytes {
+                    SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!)
+                }
+                guard status == errSecSuccess else {
+                    throw Failure(code: "OPERATION_FAILED", message: "Native IV generation failed.")
+                }
+                let content = data
+                try AESMemoryCore.checkCounter(iv, content.count)
+                var output = try AESMemoryCore.ctr(content, key, iv, encrypt)
+                defer { output.resetBytes(in: 0..<output.count) }
+                do {
+                    var envelope = Data([1])
+                    defer { envelope.resetBytes(in: 0..<envelope.count) }
+                    envelope.append(iv)
+                    envelope.append(output)
+                    var tag = Data(HMAC<SHA512>.authenticationCode(for: envelope.dropFirst(),
+                        using: SymmetricKey(data: keyHmac)))
+                    defer { tag.resetBytes(in: 0..<tag.count) }
+                    envelope.append(tag)
+                    self.commandDelegate.send(CDVPluginResult(status: CDVCommandStatus_OK,
+                        messageAsArrayBuffer: envelope), callbackId: command.callbackId)
+                }
+            } catch let error as Failure {
+                self.fail(command, error.code, error.message)
+            } catch {
+                self.fail(command, "OPERATION_FAILED", "Native AES operation failed.")
+            }
+        })
+    }
+
+    @objc(sealRecord:)
+    func sealRecord(_ command: CDVInvokedUrlCommand) { runRecord(true, command) }
+
+    @objc(openRecord:)
+    func openRecord(_ command: CDVInvokedUrlCommand) { runRecord(false, command) }
+
+    // Composite database record; arguments are [{profile}, secret, info, data] and the
+    // bounds mirror the separate HKDF and GCM actions so every rejection keeps its code.
+    private func runRecord(_ seal: Bool, _ command: CDVInvokedUrlCommand) {
+        commandDelegate.run(inBackground: {
+            do {
+                guard command.arguments.count == 4,
+                      let options = command.arguments[0] as? [String: Any] else {
+                    throw Self.invalid("Expected profile, secret, info and data.")
+                }
+                let profile = try Self.integer(options, "profile", 2, 3)
+                var secret = try Self.bytes(command.arguments, 1, "secret", 1, 1048576)
+                defer { secret.resetBytes(in: 0..<secret.count) }
+                var info = try Self.bytes(command.arguments, 2, "info", 0, 65536)
+                defer { info.resetBytes(in: 0..<info.count) }
+                var data = try Self.bytes(command.arguments, 3, "data",
+                    seal ? 0 : AESMemoryCore.recordOverhead,
+                    1048576 + (seal ? 0 : AESMemoryCore.recordOverhead))
+                defer { data.resetBytes(in: 0..<data.count) }
+                var output: Data
+                if seal {
+                    var salt = Data(count: 16)
+                    defer { salt.resetBytes(in: 0..<salt.count) }
+                    var nonce = Data(count: 12)
+                    defer { nonce.resetBytes(in: 0..<nonce.count) }
+                    let saltStatus = salt.withUnsafeMutableBytes {
+                        SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!)
+                    }
+                    let nonceStatus = nonce.withUnsafeMutableBytes {
+                        SecRandomCopyBytes(kSecRandomDefault, 12, $0.baseAddress!)
+                    }
+                    guard saltStatus == errSecSuccess, nonceStatus == errSecSuccess else {
+                        throw Failure(code: "OPERATION_FAILED", message: "Native IV generation failed.")
+                    }
+                    output = try AESMemoryCore.sealRecord(profile: UInt8(profile), secret: secret,
+                        info: info, plain: data, salt: salt, nonce: nonce)
+                } else {
+                    output = try AESMemoryCore.openRecord(profile: UInt8(profile), secret: secret,
+                        info: info, record: data)
+                }
+                defer { output.resetBytes(in: 0..<output.count) }
+                self.commandDelegate.send(CDVPluginResult(status: CDVCommandStatus_OK,
+                    messageAsArrayBuffer: output), callbackId: command.callbackId)
+            } catch let error as Failure {
+                self.fail(command, error.code, error.message)
+            } catch {
+                self.fail(command, "OPERATION_FAILED", "Native AES operation failed.")
+            }
+        })
     }
 
     @objc(encrypt:)
@@ -587,8 +702,8 @@ final class AES: CDVPlugin {
             }
         }
 
-        try checkCounter(iv, data.count)
-        var output = try ctr(data, key, iv, encrypt)
+        try AESMemoryCore.checkCounter(iv, data.count)
+        var output = try AESMemoryCore.ctr(data, key, iv, encrypt)
 
         defer { output.resetBytes(in: 0..<output.count) }
 
@@ -596,64 +711,6 @@ final class AES: CDVPlugin {
 
         return CDVPluginResult(status: CDVCommandStatus_OK,
                                messageAsMultipart: [mode, iv, output, NSNull()])
-    }
-
-    private static func checkCounter(_ iv: Data, _ length: Int) throws {
-        var carry = max(0, (length + 15) / 16 - 1)
-
-        for byte in iv.reversed() { carry = (Int(byte) + carry) >> 8 }
-
-        if carry != 0 { throw invalid("CTR counter would wrap for this data length.") }
-    }
-
-    // CryptoKit handles GCM; CommonCrypto handles CTR. CTR alone provides no
-    // authentication. Callers requiring HMAC must use the stream interface.
-    private static func ctr(_ data: Data, _ key: Data, _ iv: Data,
-                            _ encrypt: Bool) throws -> Data {
-        var cryptor: CCCryptorRef?
-        let created = key.withUnsafeBytes { keyBytes in
-            iv.withUnsafeBytes { ivBytes in
-                CCCryptorCreateWithMode(CCOperation(encrypt ? kCCEncrypt : kCCDecrypt),
-                    CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding),
-                    ivBytes.baseAddress, keyBytes.baseAddress, key.count,
-                    nil, 0, 0, CCModeOptions(kCCModeOptionCTR_BE), &cryptor)
-            }
-        }
-
-        guard created == kCCSuccess, let context = cryptor else {
-            throw Failure(code: "OPERATION_FAILED", message: "Unable to create AES-CTR context.")
-        }
-
-        // Release the CommonCrypto context on every exit, including empty data and
-        // errors. Borrowed key/IV pointers from the creation closures must not escape.
-        defer { CCCryptorRelease(context) }
-
-        if data.isEmpty { return Data() }
-
-        var output = Data(count: data.count + kCCBlockSizeAES128)
-        var moved = 0
-        var finalMoved = 0
-        let capacity = output.count
-        let status = data.withUnsafeBytes { inputBytes in
-            output.withUnsafeMutableBytes { outputBytes -> CCCryptorStatus in
-                let updated = CCCryptorUpdate(context, inputBytes.baseAddress, data.count,
-                                              outputBytes.baseAddress, capacity, &moved)
-                if updated != kCCSuccess { return updated }
-
-                return CCCryptorFinal(context, outputBytes.baseAddress!.advanced(by: moved),
-                                      capacity - moved, &finalMoved)
-            }
-        }
-
-        // CTR has no padding, so output length must equal input length. Check both
-        // the provider status and byte count before exposing the resulting Data.
-        guard status == kCCSuccess, moved + finalMoved == data.count else {
-            output.resetBytes(in: 0..<output.count)
-            throw Failure(code: "OPERATION_FAILED", message: "Native AES-CTR operation failed.")
-        }
-
-        output.count = moved + finalMoved
-        return output
     }
 
     private static func integer(_ options: [String: Any], _ name: String,
@@ -695,10 +752,7 @@ final class AES: CDVPlugin {
         return Failure(code: "INVALID_ARGUMENT", message: message)
     }
 
-    private struct Failure: Error {
-        let code: String
-        let message: String
-    }
+    private typealias Failure = AESMemoryCore.Failure
 
     private func fail(_ command: CDVInvokedUrlCommand, _ code: String, _ message: String) {
         let error = ["code": code, "message": message,

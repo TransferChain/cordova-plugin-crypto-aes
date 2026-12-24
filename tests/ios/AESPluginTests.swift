@@ -178,4 +178,36 @@ final class AESPluginTests: XCTestCase {
         }
     }
 
+    // Source-prepared only; run with the configured macOS/Xcode test host.
+    func testAuthenticatedMemoryRoundtripBoundsAndTamper() throws {
+        let key = Data(repeating: 0x27, count: 32)
+        let mac = Data(repeating: 0x65, count: 32)
+        for size in [0, 1, 15, 16, 17, 63, 64, 65, 16383, 16384, 16385, 65535, 65536] {
+            var plain = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 * 37 + 19) })
+            defer { plain.resetBytes(in: 0..<plain.count) }
+            var encoded = try binary(ok(AES(), "encryptBytes", [key, mac, plain]).message)
+            defer { encoded.resetBytes(in: 0..<encoded.count) }
+            XCTAssertEqual(encoded.count, size + 81)
+            XCTAssertEqual(encoded.first, 1)
+            var decoded = try binary(ok(AES(), "decryptBytes", [key, mac, encoded]).message)
+            defer { decoded.resetBytes(in: 0..<decoded.count) }
+            XCTAssertEqual(decoded, plain)
+            for index in [1, 16, encoded.count - 1] {
+                var changed = encoded
+                changed[index] ^= 1
+                defer { changed.resetBytes(in: 0..<changed.count) }
+                try rejects(AES(), "decryptBytes", [key, mac, changed], "AUTHENTICATION_FAILED")
+            }
+        }
+        try rejects(AES(), "encryptBytes", [key, mac, Data(count: 65537)], "INVALID_ARGUMENT")
+        try rejects(AES(), "decryptBytes", [key, mac, Data(count: 80)], "INVALID_ARGUMENT")
+        try rejects(AES(), "decryptBytes", [key, mac, Data(count: 65618)], "INVALID_ARGUMENT")
+        try rejects(AES(), "encryptBytes", [Data(count: 31), mac, Data()], "INVALID_ARGUMENT")
+        try rejects(AES(), "encryptBytes", [key, Data(count: 33), Data()], "INVALID_ARGUMENT")
+        try rejects(AES(), "encryptBytes", [], "INVALID_ARGUMENT")
+        let first = try binary(ok(AES(), "encryptBytes", [key, mac, Data()]).message)
+        let second = try binary(ok(AES(), "encryptBytes", [key, mac, Data()]).message)
+        XCTAssertNotEqual(first[1..<17], second[1..<17])
+    }
+
 }

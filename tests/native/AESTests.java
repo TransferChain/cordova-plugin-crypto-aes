@@ -209,9 +209,193 @@ public final class AESTests {
         try (var entries = Files.list(directory)) { equal(entries.count(), 0L); }
     }
 
+    private static JSONArray memoryArgs(byte[] key, byte[] mac, byte[] envelope) {
+        return new JSONArray().put(binary(key)).put(binary(mac)).put(binary(envelope));
+    }
+
+    private static void authenticatedMemory() throws Exception {
+        byte[] key = new byte[32], macKey = new byte[32], iv = new byte[16];
+        Arrays.fill(key, (byte) 3); Arrays.fill(macKey, (byte) 4);
+        for (int size : new int[] {0, 1, 15, 16, 17, 16384, 65536}) {
+            byte[] data = new byte[size]; Arrays.fill(data, (byte) 7);
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/CTR/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, new javax.crypto.spec.SecretKeySpec(key, "AES"), new javax.crypto.spec.IvParameterSpec(iv));
+            byte[] ciphertext = cipher.doFinal(data), envelope = new byte[size + 81];
+            envelope[0] = 1; System.arraycopy(iv, 0, envelope, 1, 16);
+            System.arraycopy(ciphertext, 0, envelope, 17, size);
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA512");
+            mac.init(new javax.crypto.spec.SecretKeySpec(macKey, "HmacSHA512"));
+            mac.update(envelope, 1, size + 16);
+            System.arraycopy(mac.doFinal(), 0, envelope, size + 17, 64);
+            equal(hex((byte[]) success(new AES(), "decryptBytes", memoryArgs(key, macKey, envelope))), hex(data));
+            for (int index : new int[] {1, 16, envelope.length - 1}) {
+                byte[] changed = envelope.clone(); changed[index] ^= 1;
+                rejected(new AES(), "decryptBytes", memoryArgs(key, macKey, changed), "AUTHENTICATION_FAILED");
+            }
+            byte[] changed = envelope.clone(); changed[0] = 2;
+            rejected(new AES(), "decryptBytes", memoryArgs(key, macKey, changed), "INVALID_ARGUMENT");
+            byte[] wrongKey = macKey.clone(); wrongKey[0] ^= 1;
+            rejected(new AES(), "decryptBytes", memoryArgs(key, wrongKey, envelope), "AUTHENTICATION_FAILED");
+        }
+        rejected(new AES(), "decryptBytes", new JSONArray(), "INVALID_ARGUMENT");
+        rejected(new AES(), "decryptBytes", memoryArgs(new byte[31], macKey, new byte[81]), "INVALID_ARGUMENT");
+        rejected(new AES(), "decryptBytes", memoryArgs(key, new byte[33], new byte[81]), "INVALID_ARGUMENT");
+        rejected(new AES(), "decryptBytes", memoryArgs(key, macKey, new byte[80]), "INVALID_ARGUMENT");
+        rejected(new AES(), "decryptBytes", memoryArgs(key, macKey, new byte[65536 + 82]), "INVALID_ARGUMENT");
+        rejected(new AES(), "decryptBytes", new JSONArray().put(4).put(binary(macKey)).put(binary(new byte[81])), "INVALID_ARGUMENT");
+    }
+
+    private static byte[] memory(AES plugin, String action, byte[] key, byte[] mac, byte[] data) throws Exception {
+        return (byte[]) success(plugin, action, memoryArgs(key, mac, data));
+    }
+
+    private static void memoryReferenceAndAdversarial() throws Exception {
+        Path fixtures = Path.of(System.getProperty("pluginTestRoot", "."), "tests/fixtures/aes-ctr-hmac-memory-vectors.json");
+        JSONArray vectors = new JSONArray(Files.readString(fixtures));
+        AES plugin = new AES();
+        for (int i = 0; i < vectors.length(); i++) {
+            JSONObject v = vectors.getJSONObject(i);
+            equal(hex(memory(plugin, "decryptBytes", bytes(v.getString("key")), bytes(v.getString("keyHmac")), bytes(v.getString("envelope")))), v.getString("data"));
+        }
+        JSONObject v = vectors.getJSONObject(4);
+        byte[] key = bytes(v.getString("key")), mac = bytes(v.getString("keyHmac")), envelope = bytes(v.getString("envelope"));
+        for (int index = 0; index < envelope.length; index++) {
+            for (int bit = 0; bit < 8; bit++) {
+                byte[] changed = envelope.clone(); changed[index] ^= 1 << bit;
+                rejected(plugin, "decryptBytes", memoryArgs(key, mac, changed), index == 0 ? "INVALID_ARGUMENT" : "AUTHENTICATION_FAILED");
+                Arrays.fill(changed, (byte) 0);
+            }
+        }
+        for (int size = 0; size < envelope.length; size++) {
+            rejected(plugin, "decryptBytes", memoryArgs(key, mac, Arrays.copyOf(envelope, size)), size < 81 ? "INVALID_ARGUMENT" : "AUTHENTICATION_FAILED");
+        }
+        for (int extra : new int[] {1, 16, 64, 65}) {
+            rejected(plugin, "decryptBytes", memoryArgs(key, mac, Arrays.copyOf(envelope, envelope.length + extra)), "AUTHENTICATION_FAILED");
+        }
+        for (int version = 0; version < 256; version++) {
+            if (version == 1) continue;
+            byte[] changed = envelope.clone(); changed[0] = (byte) version;
+            rejected(plugin, "decryptBytes", memoryArgs(key, mac, changed), "INVALID_ARGUMENT");
+        }
+        for (int index = 0; index < 32; index++) {
+            byte[] wrong = mac.clone(); wrong[index] ^= 1;
+            rejected(plugin, "decryptBytes", memoryArgs(key, wrong, envelope), "AUTHENTICATION_FAILED");
+        }
+        for (String action : new String[] {"encryptBytes", "decryptBytes"}) {
+            byte[] data = action.equals("encryptBytes") ? new byte[0] : envelope;
+            for (int length : new int[] {0, 1, 16, 24, 31, 33, 64}) {
+                rejected(plugin, action, memoryArgs(new byte[length], mac, data), "INVALID_ARGUMENT");
+                rejected(plugin, action, memoryArgs(key, new byte[length], data), "INVALID_ARGUMENT");
+            }
+            rejected(plugin, action, memoryArgs(key, mac, data).put("extra"), "INVALID_ARGUMENT");
+            rejected(plugin, action, new JSONArray().put(JSONObject.NULL).put(binary(mac)).put(binary(data)), "INVALID_ARGUMENT");
+        }
+        rejected(plugin, "encryptBytes", memoryArgs(key, mac, new byte[65537]), "INVALID_ARGUMENT");
+
+        // A valid MAC does not authorize CTR counter wrap.
+        byte[] wrapping = new byte[98]; wrapping[0] = 1; Arrays.fill(wrapping, 1, 17, (byte) 255);
+        javax.crypto.Mac auth = javax.crypto.Mac.getInstance("HmacSHA512");
+        auth.init(new javax.crypto.spec.SecretKeySpec(mac, "HmacSHA512"));
+        auth.update(wrapping, 1, wrapping.length - 65);
+        System.arraycopy(auth.doFinal(), 0, wrapping, wrapping.length - 64, 64);
+        rejected(plugin, "decryptBytes", memoryArgs(key, mac, wrapping), "INVALID_ARGUMENT");
+
+        java.util.Set<String> ivs = new java.util.HashSet<>();
+        for (int i = 0; i < 32; i++) {
+            byte[] encoded = memory(plugin, "encryptBytes", key, mac, new byte[] {7});
+            if (!ivs.add(hex(Arrays.copyOfRange(encoded, 1, 17)))) throw new AssertionError("Repeated native IV");
+            equal(encoded[0], (byte) 1);
+            equal(encoded.length, 82);
+            equal(hex(memory(plugin, "decryptBytes", key, mac, encoded)), "07");
+            Arrays.fill(encoded, (byte) 0);
+        }
+        for (int size : new int[] {0, 1, 15, 16, 17, 63, 64, 65, 16383, 16384, 16385, 65535, 65536}) {
+            byte[] data = new byte[size]; for (int i = 0; i < size; i++) data[i] = (byte) (i * 37 + 19);
+            byte[] encoded = memory(plugin, "encryptBytes", key, mac, data);
+            // Memory encryption -> independently implemented streaming decryption.
+            String transaction = begin(plugin), id = create(plugin, transaction, key, mac, "decrypt");
+            update(plugin, id, encoded, 17);
+            Path output = finish(plugin, id);
+            equal(hex(Files.readAllBytes(output)), hex(data));
+            success(plugin, "rollback", new JSONArray().put(transaction));
+            equal(Files.exists(output), false);
+            // Streaming encryption -> memory decryption.
+            transaction = begin(plugin); id = create(plugin, transaction, key, mac, "encrypt");
+            update(plugin, id, data, 16384);
+            output = finish(plugin, id);
+            equal(hex(memory(plugin, "decryptBytes", key, mac, Files.readAllBytes(output))), hex(data));
+            success(plugin, "rollback", new JSONArray().put(transaction));
+            equal(Files.exists(output), false);
+            Arrays.fill(data, (byte) 0); Arrays.fill(encoded, (byte) 0);
+        }
+
+        // Same native plugin, concurrent independent calls: output/IV/key isolation.
+        CallbackContext[] callbacks = new CallbackContext[16];
+        plugin.cordova = () -> POOL;
+        for (int i = 0; i < callbacks.length; i++) {
+            callbacks[i] = new CallbackContext();
+            plugin.execute("encryptBytes", memoryArgs(key, mac, new byte[] {(byte) i}), callbacks[i]);
+        }
+        for (int i = 0; i < callbacks.length; i++) {
+            if (!callbacks[i].done.await(45, TimeUnit.SECONDS)) throw new AssertionError("Native memory concurrency timeout");
+            if (callbacks[i].failure != null) throw new AssertionError("Native concurrent memory failure");
+            byte[] encoded = (byte[]) ((PluginResult) callbacks[i].result).value;
+            equal(hex(memory(plugin, "decryptBytes", key, mac, encoded)), hex(new byte[] {(byte) i}));
+            Arrays.fill(encoded, (byte) 0);
+        }
+        Arrays.fill(key, (byte) 0); Arrays.fill(mac, (byte) 0); Arrays.fill(envelope, (byte) 0);
+    }
+
+    private static JSONArray recordArgs(int profile, byte[] secret, byte[] info, byte[] data) {
+        return new JSONArray().put(new JSONObject().put("profile", profile)).put(binary(secret))
+            .put(binary(info)).put(binary(data));
+    }
+
+    // Composite database record: independent Node HKDF-SHA256 + AES-256-GCM vectors (fixed
+    // salt 01..10, nonce a0..ab) must open, and sealRecord output must open and keep the
+    // envelope layout. Errors keep the codes of the separate HKDF/GCM actions.
+    private static void compositeRecord() throws Exception {
+        byte[] secret = "synthetic secret fixture".getBytes(StandardCharsets.UTF_8);
+        byte[] plain = "synthetic record fixture 🔐".getBytes(StandardCharsets.UTF_8);
+        String[] infos = {
+            "TransferChain Pass/database-record/mnemonic/hkdf-sha256/v1",
+            "TransferChain Pass/database-record/user-identity-two/hkdf-sha256/v1"
+        };
+        String[] vectors = {
+            "AgEAAAAAAQIDBAUGBwgJCgsMDQ4PEKChoqOkpaanqKmqq8r3ljrS0SVwNtMqB//Ihq/nA4dOq8t7aTHkfe+NcNnQr4wrUdpuRA7iLuBl2A==",
+            "AwEAAAAAAQIDBAUGBwgJCgsMDQ4PEKChoqOkpaanqKmqq+5+TGNHljbtS5dgVu1X91eJZrrS7mgzFeWcTdiOmoehuOTfxsIQqqajyQqQHg=="
+        };
+        for (int index = 0; index < 2; index++) {
+            int profile = index + 2;
+            byte[] info = infos[index].getBytes(StandardCharsets.UTF_8);
+            byte[] vector = Base64.getDecoder().decode(vectors[index]);
+            equal(hex((byte[]) success(new AES(), "openRecord", recordArgs(profile, secret, info, vector))), hex(plain));
+            byte[] sealed = (byte[]) success(new AES(), "sealRecord", recordArgs(profile, secret, info, plain));
+            equal(sealed.length, plain.length + 50);
+            equal(Arrays.toString(Arrays.copyOf(sealed, 6)), Arrays.toString(new byte[] {(byte) profile, 1, 0, 0, 0, 0}));
+            equal(hex((byte[]) success(new AES(), "openRecord", recordArgs(profile, secret, info, sealed))), hex(plain));
+            equal(Arrays.equals(sealed, (byte[]) success(new AES(), "sealRecord", recordArgs(profile, secret, info, plain))), false);
+            byte[] changed = vector.clone(); changed[changed.length - 1] ^= 1;
+            rejected(new AES(), "openRecord", recordArgs(profile, secret, info, changed), "AUTHENTICATION_FAILED");
+            rejected(new AES(), "openRecord", recordArgs(profile, "wrong".getBytes(StandardCharsets.UTF_8), info, vector), "AUTHENTICATION_FAILED");
+            rejected(new AES(), "openRecord", recordArgs(profile, secret, info, Arrays.copyOf(vector, vector.length - 1)), "AUTHENTICATION_FAILED");
+            rejected(new AES(), "openRecord", recordArgs(profile, secret, info, Arrays.copyOf(vector, 49)), "INVALID_ARGUMENT");
+            changed = vector.clone(); changed[1] = 2;
+            rejected(new AES(), "openRecord", recordArgs(profile, secret, info, changed), "INVALID_ARGUMENT");
+            changed = vector.clone(); changed[0] = (byte) (profile == 2 ? 3 : 2);
+            rejected(new AES(), "openRecord", recordArgs(profile, secret, info, changed), "INVALID_ARGUMENT");
+        }
+        byte[] info = new byte[1];
+        rejected(new AES(), "sealRecord", recordArgs(1, secret, info, plain), "INVALID_ARGUMENT");
+        rejected(new AES(), "sealRecord", recordArgs(2, new byte[0], info, plain), "INVALID_ARGUMENT");
+        rejected(new AES(), "sealRecord", recordArgs(2, secret, info, new byte[1048577]), "INVALID_ARGUMENT");
+        rejected(new AES(), "sealRecord", new JSONArray(), "INVALID_ARGUMENT");
+        success(new AES(), "sealRecord", recordArgs(2, secret, info, new byte[0]));
+    }
+
     public static void main(String[] args) throws Exception {
         try {
-            aes(); authenticatedCTR();
+            aes(); authenticatedCTR(); authenticatedMemory(); memoryReferenceAndAdversarial(); compositeRecord();
             System.out.println("PASS: " + checks + " checks");
         } finally { POOL.shutdownNow(); }
     }
